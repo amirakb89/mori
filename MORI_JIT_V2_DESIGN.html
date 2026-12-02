@@ -6,14 +6,14 @@
   <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MORI JIT v2 &mdash; MORI development (5ddefa8f) documentation</title>
+  <title>MORI JIT v2 &mdash; MORI development (26f81f05) documentation</title>
       <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=b86133f3" />
       <link rel="stylesheet" type="text/css" href="_static/css/theme.css?v=9edc463e" />
 
   
       <script src="_static/jquery.js?v=5d32c60e"></script>
       <script src="_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
-      <script src="_static/documentation_options.js?v=934a0078"></script>
+      <script src="_static/documentation_options.js?v=7877e86a"></script>
       <script src="_static/doctools.js?v=9bcbadda"></script>
       <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
     <script src="_static/js/theme.js"></script>
@@ -88,12 +88,14 @@
 <li class="toctree-l1"><a class="reference internal" href="umbp-configuration.html">Configuration and environment variables</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-pure-ssd-mode.html">Pure-SSD mode and multi-drive tiers</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-numa-tier-placement.html">NUMA placement for a DRAM tier</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp-ualink-fabric.html">UALink fabric</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-kv-indexer-export.html">KV indexer export</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-monitoring.html">Monitoring</a></li>
 <li class="toctree-l1"><a class="reference internal" href="MORI-UMBP-PD-BENCHMARK.html">PD disaggregation benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="UMBP-TIER-MANAGEMENT-BENCHMARK.html">Tier-management benchmark</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-simulation.html">Simulation</a></li>
 <li class="toctree-l1"><a class="reference internal" href="umbp-calibration.html">Calibration</a></li>
+<li class="toctree-l1"><a class="reference internal" href="umbp/native-l1-cross-tray.html">Native L1 sharing across trays</a></li>
 </ul>
 <p class="caption" role="heading"><span class="caption-text">Tools</span></p>
 <ul>
@@ -225,7 +227,7 @@ mori 特有的简化：走 <code class="docutils literal notranslate"><span clas
 <td><p><strong>两侧</strong>（HIP-free）</p></td>
 </tr>
 <tr class="row-odd"><td><p>② body</p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">src/ops/dispatch_combine_v2/ep_intranode_kernel.hpp</span></code>（portable）<br><code class="docutils literal notranslate"><span class="pre">src/ops/dispatch_combine_v2/ep_intranode_1250x.hpp</span></code>（gfx125x TDM）<br><code class="docutils literal notranslate"><span class="pre">src/ops/dispatch_combine_v2/ep_internode_kernel.hpp</span></code>（internode，八个 pass 各一个 body）</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">src/ops/dispatch_combine_v2/ep_intranode_kernel.hpp</span></code>（portable）<br><code class="docutils literal notranslate"><span class="pre">src/ops/dispatch_combine_v2/ep_intranode_1250x.hpp</span></code>（gfx125x TDM）<br><code class="docutils literal notranslate"><span class="pre">src/ops/dispatch_combine_v2/ep_internode_kernel.hpp</span></code>（internode，七个 pass 各一个 body）</p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">template</span> <span class="pre">&lt;EpCfg</span> <span class="pre">kCfg,</span> <span class="pre">typename</span> <span class="pre">T&gt;</span> <span class="pre">__device__</span> <span class="pre">void</span> <span class="pre">Body(EpArgs)</span></code></p></td>
 <td><p>只有生成的 TU</p></td>
 </tr>
@@ -338,7 +340,7 @@ pip-install 时做的一份<strong>实拷贝</strong>，editable 安装下它优
 <p>发布无锁（抄 DeepEP）：编到 <code class="docutils literal notranslate"><span class="pre">tmp/&lt;uuid&gt;/</span></code> → 递归 fsync → 目录级 <code class="docutils literal notranslate"><span class="pre">rename</span></code>。抢输的删自己的、用赢家的
 ——赢家的内容一定字节相同，因为目录名就是内容哈希。</p>
 <p><code class="docutils literal notranslate"><span class="pre">&lt;arch&gt;_&lt;nic&gt;</span></code> 只为人读，正确性不依赖它，两者都已在摘要里。<strong>NIC 必须进 key</strong>：intranode LSA 不链
-NIC 相关的东西，但设备侧 GDA 会——<code class="docutils literal notranslate"><span class="pre">libmori_cco_device.bc</span></code> 本身就按 arch+NIC 现编。NIC 是进程级事实，
+NIC 相关的东西，但设备侧 GDA 会——<code class="docutils literal notranslate"><span class="pre">ccoGda&lt;P&gt;</span></code> 的 provider 由 NIC 宏选定。NIC 是进程级事实，
 读 <code class="docutils literal notranslate"><span class="pre">MORI_DEVICE_NIC</span></code>（与 CMake、<code class="docutils literal notranslate"><span class="pre">python/mori/jit/config.py</span></code> 同一个权威），不在 JIT 层另做探测。</p>
 <blockquote>
 <div><p><strong>纪律：凡是以二进制形式进入编译的东西，哈希它的字节，不是它的路径。</strong>
@@ -399,8 +401,8 @@ DeepEP 的 <code class="docutils literal notranslate"><span class="pre">TokenLay
 </pre></div>
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">MakeEpCfg</span></code> 也是拒绝非法组合的地方：<code class="docutils literal notranslate"><span class="pre">EpCfgIsValid</span></code> 不过就抛（token 字节数必须 16B 对齐、
-topk 和 worldSize 必须装进一个 wavefront、recv 容量必须覆盖最坏情况），combine 那条腿上的字节类型
-单独拒绝（§3.7）。一个编不出来或跑错的 Cfg 是构造期错误，不是运行期的错误数字。</p>
+topk 和 worldSize 必须装进一个 wavefront），低于最坏情况的 recv 容量只在 gfx125x 上拒绝（那里的 body
+不丢 token），combine 那条腿上的字节类型单独拒绝（§3.7）。一个编不出来或跑错的 Cfg 是构造期错误，不是运行期的错误数字。</p>
 </section>
 <section id="id6">
 <h3>3.6 环境变量<a class="headerlink" href="#id6" title="Link to this heading"></a></h3>
@@ -486,9 +488,9 @@ kernel 内还是 host 侧）、<code class="docutils literal notranslate"><span 
 ctypes plan 的关键字参数各自在 <code class="docutils literal notranslate"><span class="pre">_wrap_*</span></code> 里适配。</p>
 <p><strong>特性面是真包含不是交集</strong>：HIP 后端做 gather combine，dispatch 收 bf16/fp32/fp8/fp4、combine 出
 bf16/fp32（§3.7）；带 <code class="docutils literal notranslate"><span class="pre">quant_type</span></code> 时做量化 scatter combine（gfx942/gfx950 是逐源 token 落地一行、
-本地反量化累加，gfx125x 是 push）。其余一概不接：非量化 scatter、StdMoE、routing replay、
-<code class="docutils literal notranslate"><span class="pre">local_expert_count</span></code>。能力门在<strong>构造期</strong>跑、且在分配 arena
-之前——问它要 scatter 会当场报错并列出缺什么，而不是发射时给出错误数字，也不会先占住一个对称 window
+本地反量化累加，gfx125x 是 push）。gfx942/gfx950 上另有非量化 scatter、<code class="docutils literal notranslate"><span class="pre">max_total_recv_tokens</span></code> 截断、routing
+replay、<code class="docutils literal notranslate"><span class="pre">local_expert_count</span></code> 和 bf16 StdMoE。能力门在<strong>构造期</strong>跑、且在分配 arena
+之前——问它要不支持的功能（如 gfx125x 上的非量化 scatter）会当场报错并列出缺什么，而不是发射时给出错误数字，也不会先占住一个对称 window
 再失败。</p>
 <p><code class="docutils literal notranslate"><span class="pre">_regions</span></code> 归子类还消掉一个陷阱：FlyDSL 的 <code class="docutils literal notranslate"><span class="pre">off_out_tok</span></code> 对 dispatch 指 <code class="docutils literal notranslate"><span class="pre">disp_out</span></code>、对 combine 指
 <code class="docutils literal notranslate"><span class="pre">out_tok</span></code>，任何共享的 offset 传递路径都会静默接错 buffer。HIP 后端的 internode 布局又是另一张表，
@@ -571,7 +573,7 @@ shape/dtype、每档的 active QP 数、op 的 drain QP 数和普通 combine 的
 </div>
 <p><code class="docutils literal notranslate"><span class="pre">_launch_multi</span></code> 是批量发射：N 个共享同一 args 布局的 plan，填一次参数结构、穿一次 ABI，
 然后按序发射（C++ 侧就是对同一个 <code class="docutils literal notranslate"><span class="pre">argBuf</span></code> 循环 <code class="docutils literal notranslate"><span class="pre">vt-&gt;launch</span></code>，不认识任何具体 kernel）。
-EP 的 internode 序列一次 dispatch 是 2 个 pass、一次 combine 是 4 个，本来要穿 6 次。</p>
+EP 的 internode 序列一次 dispatch 是 2 个 pass、一次 combine 是 3 个(zero-copy 且不折叠 weights 时跳过 CombineSync,只剩 2 个),本来要穿 5 次。</p>
 <p>Python 侧对应 <code class="docutils literal notranslate"><span class="pre">plan_api.LaunchGroup</span></code>：<strong>plan 集合固定时把校验和 handle 数组挪到构建期</strong>，
 发射路径只剩填参数和那一次 ABI 调用。「共享同一 args 布局」按完整的
 <code class="docutils literal notranslate"><span class="pre">(name,</span> <span class="pre">offset,</span> <span class="pre">size)</span></code> 序列比对，不是只比 <code class="docutils literal notranslate"><span class="pre">sizeof</span></code>——理由见 §3.2：internode 的 args 有 37 个字段，
@@ -600,7 +602,7 @@ EP 的 internode 序列一次 dispatch 是 2 个 pass、一次 combine 是 4 个
 EP 专用的只有薄 shim <code class="docutils literal notranslate"><span class="pre">ops/dispatch_combine_v2/ep_plans.py</span></code>——它 <code class="docutils literal notranslate"><span class="pre">load_library(&quot;libmori_ops_v2.so&quot;)</span></code>
 触发注册，再暴露 intranode 的 <code class="docutils literal notranslate"><span class="pre">EpDispatchPlan</span></code>/<code class="docutils literal notranslate"><span class="pre">EpCombinePlan</span></code>，以及 internode 的
 <code class="docutils literal notranslate"><span class="pre">EP_INTERNODE_PLANS</span></code>：按 pass 名（<code class="docutils literal notranslate"><span class="pre">copystaging</span></code> / <code class="docutils literal notranslate"><span class="pre">dispatch</span></code> / <code class="docutils literal notranslate"><span class="pre">dispatch_ll</span></code> / <code class="docutils literal notranslate"><span class="pre">combinesync</span></code> /
-<code class="docutils literal notranslate"><span class="pre">combinesyncbarrier</span></code> / <code class="docutils literal notranslate"><span class="pre">combine</span></code> / <code class="docutils literal notranslate"><span class="pre">combine_ll</span></code> / <code class="docutils literal notranslate"><span class="pre">combineall</span></code>）索引的八个 plan，因为它的一次
+<code class="docutils literal notranslate"><span class="pre">combine</span></code> / <code class="docutils literal notranslate"><span class="pre">combine_ll</span></code> / <code class="docutils literal notranslate"><span class="pre">combineall</span></code>）索引的七个 plan，因为它的一次
 dispatch/combine 就是一串 pass，每个 pass 各是一个模块。约定两条：标为 <code class="docutils literal notranslate"><span class="pre">e</span></code> 的字段接受 dtype 名或 torch
 dtype；launch 参数里 <code class="docutils literal notranslate"><span class="pre">off&lt;Region&gt;</span></code> 是 arena region 偏移，传 <code class="docutils literal notranslate"><span class="pre">arena=</span></code> 就绑定一次。internode 的枚举不走
 通用的 <code class="docutils literal notranslate"><span class="pre">DTYPES</span></code>，而是 <code class="docutils literal notranslate"><span class="pre">make_plan(...,</span> <span class="pre">enums=...)</span></code> 传进去的两张自己的表 <code class="docutils literal notranslate"><span class="pre">INTERNODE_DTYPES</span></code> /
@@ -712,15 +714,25 @@ dispatch 41→3、combine 57→10（<code class="docutils literal notranslate"><
 <code class="docutils literal notranslate"><span class="pre">shmem</span></code> 命名空间只是那层抽象加几个与后端无关的自旋。TDM 那套机器（<code class="docutils literal notranslate"><span class="pre">amd_gfx1250_TDM.h</span></code> builtin、
 <code class="docutils literal notranslate"><span class="pre">_cusplit_*</span></code> 设备全局暂存池）原样保留。范围收到 hip 后端能服务的部分：非量化的 TDM dispatch +
 PULL/QUAD gather combine。</p>
-<p><strong>HIP 后端未实现</strong>（由能力门在构造期拒绝）：非量化 scatter combine、StdMoE、per-token
-scales 转发、routing replay、<code class="docutils literal notranslate"><span class="pre">local_expert_count</span></code>。这些在 FlyDSL 后端都有。注意 fp8/fp4 <strong>dispatch</strong>
+<p><strong>HIP 后端未实现</strong>（由能力门在构造期拒绝）：gfx125x 上的非量化 scatter combine、
+<code class="docutils literal notranslate"><span class="pre">max_total_recv_tokens</span></code> 截断和 StdMoE（gfx125x 上的 routing replay 与 <code class="docutils literal notranslate"><span class="pre">local_expert_count</span></code> 不在门里拒绝，
+op 不声明这两个能力，调用时报 <code class="docutils literal notranslate"><span class="pre">NotImplementedError</span></code>）；这些在 FlyDSL 后端都有。</p>
+<p>gfx942/gfx950 的 dispatch 在 grid barrier 前让每个 block 用一次 <code class="docutils literal notranslate"><span class="pre">s_waitcnt</span></code> 排空自己的对端写（HIP 与
+FlyDSL 相同），不做 L2 写回。cco 窗口是 cached 时（<code class="docutils literal notranslate"><span class="pre">CCO_UNCACHED_WINDOW=0</span></code>，或 ROCm 7.14 之前的 VMM
+路径忽略 uncached）按内存模型应改为每 block 一次 system release；但这些对端写不经 release 也已可见
+（<code class="docutils literal notranslate"><span class="pre">FRESH=1</span></code> 在 cached 窗口下同样通过），而 release 会让 dispatch 慢 6–40%，所以只做排空。
+<code class="docutils literal notranslate"><span class="pre">local_expert_count</span></code> 与 StdMoE 的两个 convert 是三个只读写本 rank 行的本地 kernel
+（<code class="docutils literal notranslate"><span class="pre">ep_local_kernels.hpp</span></code>，<code class="docutils literal notranslate"><span class="pre">ep_local_expert_count</span></code> / <code class="docutils literal notranslate"><span class="pre">ep_convert_dispatch</span></code> / <code class="docutils literal notranslate"><span class="pre">ep_convert_combine</span></code>
+三个 plan，自有的 <code class="docutils literal notranslate"><span class="pre">EpLocalCfg</span></code> / <code class="docutils literal notranslate"><span class="pre">EpLocalArgs</span></code>）；方法和输出 buffer 归父类，后端只在 <code class="docutils literal notranslate"><span class="pre">KernelSet</span></code>
+里交回 callable，能力由 callable 是否存在决定。注意 fp8/fp4 <strong>dispatch</strong>
 已经支持（§3.7）——那是搬运已量化的载荷，和让 mori 自己量化的 <code class="docutils literal notranslate"><span class="pre">quant_type</span></code> 是两回事。</p>
 <p><strong>cross-node 也有了</strong>：<code class="docutils literal notranslate"><span class="pre">src/ops/dispatch_combine_v2/</span></code> 现在是三个 body 头文件——两个 intranode
-（portable / gfx125x TDM）加一个 <code class="docutils literal notranslate"><span class="pre">ep_internode_kernel.hpp</span></code>，后者在一个头里放八个 pass 的 body，
-对应 <code class="docutils literal notranslate"><span class="pre">ep_internode_spec.cpp</span></code> 注册的八个 Spec / 八个 plan（<code class="docutils literal notranslate"><span class="pre">ep_internode_</span></code> + <code class="docutils literal notranslate"><span class="pre">copystaging</span></code> /
-<code class="docutils literal notranslate"><span class="pre">dispatch</span></code> / <code class="docutils literal notranslate"><span class="pre">dispatch_ll</span></code> / <code class="docutils literal notranslate"><span class="pre">combinesync</span></code> / <code class="docutils literal notranslate"><span class="pre">combinesyncbarrier</span></code> / <code class="docutils literal notranslate"><span class="pre">combine</span></code> / <code class="docutils literal notranslate"><span class="pre">combine_ll</span></code> /
-<code class="docutils literal notranslate"><span class="pre">combineall</span></code>）。一轮 dispatch 发 copystaging + dispatch 或 dispatch_ll，一轮 combine 发
-combinesync + combinesyncbarrier + combine 或 combine_ll + combineall。</p>
+（portable / gfx125x TDM）加一个 <code class="docutils literal notranslate"><span class="pre">ep_internode_kernel.hpp</span></code>，后者在一个头里放七个 pass 的 body，
+对应 <code class="docutils literal notranslate"><span class="pre">ep_internode_spec.cpp</span></code> 注册的七个 Spec / 七个 plan（<code class="docutils literal notranslate"><span class="pre">ep_internode_</span></code> + <code class="docutils literal notranslate"><span class="pre">copystaging</span></code> /
+<code class="docutils literal notranslate"><span class="pre">dispatch</span></code> / <code class="docutils literal notranslate"><span class="pre">dispatch_ll</span></code> / <code class="docutils literal notranslate"><span class="pre">combinesync</span></code> / <code class="docutils literal notranslate"><span class="pre">combine</span></code> / <code class="docutils literal notranslate"><span class="pre">combine_ll</span></code> / <code class="docutils literal notranslate"><span class="pre">combineall</span></code>）。一轮
+dispatch 发 copystaging + dispatch 或 dispatch_ll，一轮 combine 发 combinesync + combine 或
+combine_ll + combineall（节点内 barrier 在 combine pass 开头；输入已在 <code class="docutils literal notranslate"><span class="pre">combine_in_view()</span></code> 且不折叠
+weights 时不发 combinesync）。</p>
 <p>选择仍然没有 <code class="docutils literal notranslate"><span class="pre">kernel_type</span></code> 枚举，但有两级选择器：走不走 internode 由 <code class="docutils literal notranslate"><span class="pre">gpu_per_node</span> <span class="pre">&lt;</span> <span class="pre">world_size</span></code>
 （<code class="docutils literal notranslate"><span class="pre">EpDispatchCombineConfig.is_internode</span></code>）决定，只有 <code class="docutils literal notranslate"><span class="pre">hip</span></code> 后端实现它，FlyDSL 后端在能力门里直接
 报错；走哪一族由 <code class="docutils literal notranslate"><span class="pre">internode_kernel</span> <span class="pre">=</span> <span class="pre">auto</span> <span class="pre">|</span> <span class="pre">v2</span> <span class="pre">|</span> <span class="pre">v2_ll</span></code> 决定。<code class="docutils literal notranslate"><span class="pre">v2</span></code> 和 <code class="docutils literal notranslate"><span class="pre">v2_ll</span></code> 是<strong>两族独立
@@ -799,7 +811,7 @@ kernel</strong>——独立的 JIT 模块、入口符号和缓存 key，不是�
 
   <div role="contentinfo">
     <p>&#169; Copyright 2026, AMD.
-      <span class="lastupdated">Last updated on 2026-11-20.
+      <span class="lastupdated">Last updated on 2026-12-02.
       </span></p>
   </div>
 
