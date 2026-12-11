@@ -536,7 +536,7 @@ bool PageBackend::Commit(uint64_t slot_id, const std::string& key, uint64_t& byt
 }
 
 bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed,
-                               std::optional<uint32_t> checksum) {
+                               std::optional<uint32_t> checksum, std::optional<uint32_t> expected) {
   bytes_committed = 0;
   auto it = pending_.find(slot_id);
   if (it == pending_.end()) {
@@ -566,6 +566,21 @@ bool PageBackend::CommitLocked(uint64_t slot_id, const std::string& key, uint64_
     pending_.erase(it);
     return true;
   }
+
+  // The bytes that landed are not the bytes the caller sent: publish nothing.
+  // The caller (a tier move) still holds its source and may try again.
+  if (verify_crc_ && checksum && expected && *checksum != *expected) {
+    checksum_commit_mismatch_.fetch_add(1, std::memory_order_relaxed);
+    MORI_UMBP_ERROR(
+        "[PageBackend] checksum mismatch at commit tier={} key='{}' size={} expected={:#010x} "
+        "actual={:#010x}: nothing published",
+        TierTypeName(tier_), key, it->second.size, *expected, *checksum);
+    if (allocator_) allocator_->Deallocate(it->second.pages);
+    pending_.erase(it);
+    return false;
+  }
+  // Bytes this host cannot read keep the checksum they arrived with.
+  if (verify_crc_ && !checksum) checksum = expected;
 
   OwnedSlot owned;
   owned.pages = std::move(it->second.pages);
@@ -603,7 +618,8 @@ std::vector<CommitResult> PageBackend::BatchCommit(const std::vector<CommitReque
   for (size_t i = 0; i < entries.size(); ++i) {
     out[i].success =
         CommitLocked(entries[i].slot_id, entries[i].key, out[i].bytes_committed,
-                     i < checksums.size() ? checksums[i] : std::nullopt);
+                     i < checksums.size() ? checksums[i] : std::nullopt,
+                     entries[i].expected_checksum);
   }
   return out;
 }
@@ -751,8 +767,29 @@ bool PageBackend::AcquireMigrationRead(const std::string& key, ResolvedEntry* re
   resolved->pages = owned->second.pages;
   resolved->size = owned->second.size;
   resolved->page_size = page_size_;
+  resolved->generation = owned->second.generation;
+  resolved->checksum = owned->second.checksum;
   pins_[key] = PinState{next_pin_token_++, std::chrono::steady_clock::now()};
-  return true;
+  lock.unlock();
+
+  // A move must not copy bad bytes into a new tier and present them as good.
+  // Checked outside the lock; the pin just taken holds the pages.
+  if (!verify_crc_ || !resolved->checksum) return true;
+  const std::optional<uint32_t> actual = ChecksumPages(key, resolved->pages, resolved->size);
+  if (!actual || *actual == *resolved->checksum) return true;
+
+  lock.lock();
+  pins_.erase(key);
+  if (QuarantineLocked(key, resolved->generation)) {
+    checksum_move_source_mismatch_.fetch_add(1, std::memory_order_relaxed);
+    MORI_UMBP_ERROR(
+        "[PageBackend] checksum mismatch at move source tier={} key='{}' size={} generation={} "
+        "expected={:#010x} actual={:#010x}: copy withdrawn, move abandoned",
+        TierTypeName(tier_), key, resolved->size, resolved->generation, *resolved->checksum,
+        *actual);
+  }
+  *resolved = ResolvedEntry{};
+  return false;
 }
 
 void PageBackend::ReleaseMigrationRead(const std::string& key) {
@@ -987,6 +1024,8 @@ std::vector<MetricSample> PageBackend::SampleMetrics() const {
   bytes("checksum_get_ok", checksum_get_bytes_);
   event("checksum_get_mismatch", checksum_get_mismatch_);
   event("checksum_get_unverified", checksum_get_unverified_);
+  event("checksum_commit_mismatch", checksum_commit_mismatch_);
+  event("checksum_move_source_mismatch", checksum_move_source_mismatch_);
   return out;
 }
 

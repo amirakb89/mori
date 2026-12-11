@@ -665,6 +665,13 @@ target_link_libraries(test_ssd_backend PRIVATE umbp_common GTest::gtest_main)
 target_compile_features(test_ssd_backend PRIVATE cxx_std_17)
 add_test(NAME umbp_ssd_backend COMMAND test_ssd_backend)
 
+# A tier move carries the object's checksum: a bad source is withdrawn, a bad
+# target (DRAM, SSD in place, SSD staged) publishes nothing.
+add_executable(test_tier_move_integrity test_tier_move_integrity.cpp)
+target_link_libraries(test_tier_move_integrity PRIVATE umbp_common GTest::gtest_main)
+target_compile_features(test_tier_move_integrity PRIVATE cxx_std_17)
+add_test(NAME test_tier_move_integrity COMMAND test_tier_move_integrity)
+
 # test_peer_service_dispatch — PeerServiceServer dispatch through
 # BackendRegistry: tier compatibility, named same-tier instances, the
 # backend-id-tagged opaque slot_id that makes Commit/Abort unambiguous,

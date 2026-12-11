@@ -449,8 +449,13 @@ class PageBackend : public MediumBackend {
 
   AllocateResult AllocateLocked(const std::string& key, uint64_t size,
                                 int preferred_numa_node = -1);
+  // `checksum` is what ChecksumPendingSlots took over the slot's bytes;
+  // `expected` what the caller says they must be (CommitRequest).  A mismatch
+  // drops the slot and publishes nothing.  When the bytes could not be read,
+  // `expected` is kept as the object's checksum.
   bool CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed,
-                    std::optional<uint32_t> checksum = std::nullopt);
+                    std::optional<uint32_t> checksum = std::nullopt,
+                    std::optional<uint32_t> expected = std::nullopt);
 
   // ---- integrity (see OwnershipConfig::verify_crc) ----
 
@@ -657,6 +662,8 @@ class PageBackend : public MediumBackend {
   std::atomic<uint64_t> checksum_get_bytes_{0};
   std::atomic<uint64_t> checksum_get_mismatch_{0};
   std::atomic<uint64_t> checksum_get_unverified_{0};
+  std::atomic<uint64_t> checksum_commit_mismatch_{0};
+  std::atomic<uint64_t> checksum_move_source_mismatch_{0};
 
   bool owns_memory_ = false;  // true once Init() has self-allocated
   std::vector<TransferRef> owned_refs_;

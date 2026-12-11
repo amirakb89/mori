@@ -153,6 +153,12 @@ struct AllocateResult {
 struct CommitRequest {
   uint64_t slot_id = 0;
   std::string key;
+  // ObjectChecksum the committed bytes must have (umbp/common/checksum.h), when
+  // the caller knows it: a tier move carries the source's.  A medium that can
+  // check it does so before publishing, and a mismatch fails the commit with
+  // nothing published.  One that cannot check keeps it as the object's checksum.
+  // In-process only; not carried on the wire.
+  std::optional<uint32_t> expected_checksum;
 };
 
 struct CommitResult {
@@ -215,6 +221,11 @@ struct ResolvedEntry {
   // read to learn whether what it read was still this copy.  0: the medium does
   // not stamp copies.
   uint64_t generation = 0;
+
+  // The object's stored checksum (ObjectChecksum), set by AcquireMigrationRead
+  // so a tier move can hand it to the target's commit.  Empty when the medium
+  // keeps none for this copy.  In-process only; not carried on the wire.
+  std::optional<uint32_t> checksum;
 };
 
 // The next copy generation.  One counter for the whole process, so two media,

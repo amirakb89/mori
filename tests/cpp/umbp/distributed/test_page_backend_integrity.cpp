@@ -271,6 +271,52 @@ TEST(PageBackendIntegrity, OwnerPullCommitIsChecksummed) {
   EXPECT_FALSE(Found(backend->Resolve("a")));
 }
 
+// A commit that names the checksum its bytes must have (a tier move's source
+// checksum) publishes only if they do.
+TEST(PageBackendIntegrity, CommitChecksTheExpectedChecksum) {
+  auto backend = MakeHostBackend();
+  ASSERT_NE(backend, nullptr);
+  const uint64_t before = Available(*backend);
+  for (bool match : {false, true}) {
+    const auto value = Value(1);
+    const uint32_t good = ObjectChecksum("a", value.data(), value.size());
+    auto alloc = backend->BatchAllocate({AllocateRequest{"a", value.size()}}).front();
+    ASSERT_EQ(alloc.outcome, AllocateOutcome::kSuccessAllocated);
+    for (size_t i = 0; i < alloc.pages.size(); ++i) {
+      std::memcpy(PageBytes(*backend, alloc.pages[i]), value.data() + i * kPage,
+                  LogicalPageBytes(i, alloc.pages.size(), kPage, value.size()));
+    }
+    backend->DrainPendingEvents();
+    const bool ok =
+        backend->BatchCommit({CommitRequest{alloc.slot_id, "a", match ? good : good ^ 1u}})
+            .front()
+            .success;
+    EXPECT_EQ(ok, match);
+    EXPECT_EQ(backend->Contains("a"), match);
+    if (!match) {
+      EXPECT_EQ(Available(*backend), before);  // the slot's pages are back
+      EXPECT_TRUE(backend->DrainPendingEvents().empty());
+    }
+  }
+  EXPECT_EQ(Event(*backend, "checksum_commit_mismatch"), 1u);
+}
+
+// A medium whose bytes this host cannot read keeps the checksum a commit
+// brought, so the object still has one to hand on.
+TEST(PageBackendIntegrity, UnreadableTargetKeepsTheCarriedChecksum) {
+  PageBackend::TierConfig cfg;
+  cfg.buffer_sizes = {16 * kPage};
+  cfg.buffer_descs = {{0xA0}};
+  PageBackend backend(TierType::DRAM, kPage, cfg, std::chrono::seconds(30));
+  auto alloc = backend.BatchAllocate({AllocateRequest{"a", kValueSize}}).front();
+  ASSERT_EQ(alloc.outcome, AllocateOutcome::kSuccessAllocated);
+  ASSERT_TRUE(backend.BatchCommit({CommitRequest{alloc.slot_id, "a", 0x1234u}}).front().success);
+  ResolvedEntry moved;
+  ASSERT_TRUE(backend.AcquireMigrationRead("a", &moved, false));
+  EXPECT_EQ(moved.checksum, 0x1234u);
+  backend.ReleaseMigrationRead("a");
+}
+
 // UMBP_DRAM_VERIFY_CRC=0: nothing is computed, so nothing is caught -- the
 // baseline the overhead is measured against.
 TEST(PageBackendIntegrity, VerificationOffServesAsBefore) {
