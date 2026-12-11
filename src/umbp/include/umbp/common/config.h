@@ -90,9 +90,12 @@ struct UMBPDramConfig {
   // region; a bigger buffer is registered in pieces.  0 = no limit.
   size_t max_mr_bytes = kDefaultDramMaxMrBytes;
   // Checksum each object at commit and verify it before a read is served; a
-  // copy that fails is withdrawn and the read misses.  The SSD tier's
-  // verify_crc, for DRAM.
-  bool verify_crc = true;
+  // copy that fails is withdrawn and the read misses (UMBP_DRAM_VERIFY_CRC).
+  // Off by default: every byte of every put and get then passes through a CPU
+  // core, ~53 us per 2 MiB object at ~39 GB/s, on the request path.  Turn it on
+  // to catch memory or transfer corruption.  Unlike the SSD tier's verify_crc,
+  // which a drive's bandwidth hides.
+  bool verify_crc = false;
 };
 
 struct UMBPIoConfig {

@@ -52,30 +52,6 @@ struct Crc32cTable {
 
 constexpr Crc32cTable kCrc32cTable{};
 
-#ifdef UMBP_CRC32C_X86
-__attribute__((target("sse4.2"))) uint32_t CrcUpdateHw(const uint8_t* p, size_t size,
-                                                       uint32_t crc) {
-  uint64_t acc = crc;
-  while (size >= sizeof(uint64_t)) {
-    uint64_t chunk;
-    std::memcpy(&chunk, p, sizeof(chunk));
-    acc = _mm_crc32_u64(acc, chunk);
-    p += sizeof(uint64_t);
-    size -= sizeof(uint64_t);
-  }
-  uint32_t tail = static_cast<uint32_t>(acc);
-  while (size--) tail = _mm_crc32_u8(tail, *p++);
-  return tail;
-}
-
-bool DetectSse42() {
-  __builtin_cpu_init();
-  return __builtin_cpu_supports("sse4.2");
-}
-
-const bool kHasSse42 = DetectSse42();
-#endif  // UMBP_CRC32C_X86
-
 // Combine works in GF(2) polynomials modulo the CRC polynomial, in the same
 // reflected bit order as the CRC (bit 31 is x^0).  This is zlib's
 // multmodp / x2nmodp (crc32.c, 1.2.12+) with the Castagnoli polynomial and a
@@ -123,6 +99,65 @@ uint32_t X2nModP(uint64_t n, unsigned k) {
   }
   return p;
 }
+
+#ifdef UMBP_CRC32C_X86
+// One stream: 8 bytes per crc32 instruction, each waiting for the last.
+__attribute__((target("sse4.2"))) uint32_t CrcUpdateHw1(const uint8_t* p, size_t size,
+                                                        uint32_t crc) {
+  uint64_t acc = crc;
+  while (size >= sizeof(uint64_t)) {
+    uint64_t chunk;
+    std::memcpy(&chunk, p, sizeof(chunk));
+    acc = _mm_crc32_u64(acc, chunk);
+    p += sizeof(uint64_t);
+    size -= sizeof(uint64_t);
+  }
+  uint32_t tail = static_cast<uint32_t>(acc);
+  while (size--) tail = _mm_crc32_u8(tail, *p++);
+  return tail;
+}
+
+// Below this lane size a buffer is not split: the merge costs about a
+// microsecond, which is what one stream needs for ~12 KiB.
+constexpr size_t kMinLaneBytes = 4096;
+
+// Three streams over three equal lanes.  The crc32 instruction takes 3 cycles
+// to produce its result but can start every cycle, so one stream leaves it idle
+// two cycles in three; three independent ones keep it busy.  The lanes are
+// merged with the combine above, so the result is bit-for-bit one stream's.
+// Measured 13.4 -> 39 GB/s on one EPYC 9575F core.
+__attribute__((target("sse4.2"))) uint32_t CrcUpdateHw(const uint8_t* p, size_t size,
+                                                       uint32_t crc) {
+  const size_t lane = (size / 3) & ~size_t{7};
+  if (lane < kMinLaneBytes) return CrcUpdateHw1(p, size, crc);
+  uint64_t a = crc, b = kCrc32cInit, c = kCrc32cInit;
+  const uint8_t* pb = p + lane;
+  const uint8_t* pc = p + 2 * lane;
+  for (size_t i = 0; i < lane; i += sizeof(uint64_t)) {
+    uint64_t x, y, z;
+    std::memcpy(&x, p + i, sizeof(x));
+    std::memcpy(&y, pb + i, sizeof(y));
+    std::memcpy(&z, pc + i, sizeof(z));
+    a = _mm_crc32_u64(a, x);
+    b = _mm_crc32_u64(b, y);
+    c = _mm_crc32_u64(c, z);
+  }
+  // ~a is the finished CRC of everything before plus lane A; B and C are
+  // finished CRCs of their lanes alone.  Appending a lane multiplies by
+  // x^(8 * lane), one power for both merges.
+  const uint32_t shift = X2nModP(lane, kMaxShift);
+  uint32_t merged = MultModP(shift, ~static_cast<uint32_t>(a)) ^ ~static_cast<uint32_t>(b);
+  merged = MultModP(shift, merged) ^ ~static_cast<uint32_t>(c);
+  return CrcUpdateHw1(p + 3 * lane, size - 3 * lane, ~merged);
+}
+
+bool DetectSse42() {
+  __builtin_cpu_init();
+  return __builtin_cpu_supports("sse4.2");
+}
+
+const bool kHasSse42 = DetectSse42();
+#endif  // UMBP_CRC32C_X86
 
 }  // namespace
 

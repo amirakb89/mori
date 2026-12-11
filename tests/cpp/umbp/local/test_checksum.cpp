@@ -70,6 +70,26 @@ TEST(Checksum, PortableMatchesSelectedPath) {
   }
 }
 
+// From 12 KiB up the hardware path runs three streams and merges them.  It must
+// still equal one stream: on both sides of the split, at every alignment, for
+// tails that are not a multiple of 8, and starting mid-object (after the key),
+// which is how an object checksum always reaches it.
+TEST(Checksum, ThreeStreamPathMatchesOneStream) {
+  const auto buf = RandomBytes((2ULL << 20) + 64, 0xBEEF);
+  const std::string key = "prefix/block/0001";
+  const uint32_t after_key = Crc32cUpdatePortable(key.data(), key.size());
+  for (size_t n : {size_t{12287}, size_t{12288}, size_t{12289}, size_t{12295}, size_t{24583},
+                   size_t{65541}, size_t{(1 << 20) + 3}, size_t{2 << 20}, size_t{(2 << 20) + 13}}) {
+    for (size_t align = 0; align < 8; ++align) {
+      for (uint32_t start : {kCrc32cInit, after_key}) {
+        ASSERT_EQ(Crc32cUpdate(buf.data() + align, n, start),
+                  Crc32cUpdatePortable(buf.data() + align, n, start))
+            << "n=" << n << " align=" << align << " start=" << start;
+      }
+    }
+  }
+}
+
 // One checksum on every medium: an object's DRAM checksum is its SSD record CRC.
 TEST(Checksum, MatchesSsdRecordCrc) {
   const auto value = RandomBytes(10007, 7);

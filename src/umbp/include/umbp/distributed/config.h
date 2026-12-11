@@ -174,7 +174,7 @@ struct DramOwnershipConfig {
   bool numa_strict = false;
   int prefault_threads = 0;
   uint64_t max_mr_bytes = kDefaultDramMaxMrBytes;  // see UMBPDramConfig
-  bool verify_crc = true;                          // see UMBPDramConfig
+  bool verify_crc = false;                         // see UMBPDramConfig
 };
 
 // HBM-tier ownership knobs.  Deliberately NOT a superset of the DRAM ones:

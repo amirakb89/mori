@@ -39,6 +39,8 @@
 #include <vector>
 
 #include "umbp/common/checksum.h"
+#include "umbp/common/config.h"
+#include "umbp/distributed/config.h"
 #include "umbp/distributed/peer/backend/page_backend.h"
 #include "umbp/distributed/range_map.h"
 
@@ -307,6 +309,7 @@ TEST(PageBackendIntegrity, UnreadableTargetKeepsTheCarriedChecksum) {
   PageBackend::TierConfig cfg;
   cfg.buffer_sizes = {16 * kPage};
   cfg.buffer_descs = {{0xA0}};
+  cfg.verify_crc = true;
   PageBackend backend(TierType::DRAM, kPage, cfg, std::chrono::seconds(30));
   auto alloc = backend.BatchAllocate({AllocateRequest{"a", kValueSize}}).front();
   ASSERT_EQ(alloc.outcome, AllocateOutcome::kSuccessAllocated);
@@ -315,6 +318,15 @@ TEST(PageBackendIntegrity, UnreadableTargetKeepsTheCarriedChecksum) {
   ASSERT_TRUE(backend.AcquireMigrationRead("a", &moved, false));
   EXPECT_EQ(moved.checksum, 0x1234u);
   backend.ReleaseMigrationRead("a");
+}
+
+// Off unless asked for: it puts every byte of every put and get through a CPU
+// core on the request path.
+TEST(PageBackendIntegrity, OffByDefault) {
+  EXPECT_FALSE(UMBPDramConfig{}.verify_crc);
+  EXPECT_FALSE(DramOwnershipConfig{}.verify_crc);
+  EXPECT_FALSE(PageBackend::OwnershipConfig{}.verify_crc);
+  EXPECT_FALSE(PageBackend::TierConfig{}.verify_crc);
 }
 
 // UMBP_DRAM_VERIFY_CRC=0: nothing is computed, so nothing is caught -- the
@@ -335,6 +347,7 @@ TEST(PageBackendIntegrity, UnreadablePagesAreServedUnverified) {
   PageBackend::TierConfig cfg;
   cfg.buffer_sizes = {16 * kPage};
   cfg.buffer_descs = {{0xA0}};
+  cfg.verify_crc = true;
   PageBackend backend(TierType::DRAM, kPage, cfg, std::chrono::seconds(30));
   auto alloc = backend.BatchAllocate({AllocateRequest{"a", kValueSize}}).front();
   ASSERT_EQ(alloc.outcome, AllocateOutcome::kSuccessAllocated);

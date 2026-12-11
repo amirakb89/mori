@@ -153,6 +153,7 @@ class TierMoveIntegrityTest : public ::testing::Test {
   static PageBackend::OwnershipConfig DramConfig() {
     PageBackend::OwnershipConfig cfg;
     cfg.buffer_sizes = {8 * kPage};
+    cfg.verify_crc = true;  // off by default
     return cfg;
   }
 

@@ -189,7 +189,7 @@ class PageBackend : public MediumBackend {
     // may be empty when the buffers are not addressable here.
     std::vector<void*> buffer_bases;
     // See OwnershipConfig::verify_crc.
-    bool verify_crc = true;
+    bool verify_crc = false;
   };
 
   // Ownership config: sizes only.  Init(TransferEngine*) self-allocates one
@@ -210,8 +210,9 @@ class PageBackend : public MediumBackend {
     uint64_t max_mr_bytes = kDefaultDramMaxMrBytes;
     // Checksum each object at commit and verify it before a resolve hands it
     // out (UMBP_DRAM_VERIFY_CRC).  A copy that fails is withdrawn: the resolve
-    // misses, and the reader falls back to another copy or recomputes.
-    bool verify_crc = true;
+    // misses, and the reader falls back to another copy or recomputes.  Off by
+    // default; see UMBPDramConfig::verify_crc for what it costs.
+    bool verify_crc = false;
   };
 
   // `pending_ttl` is the only TTL in the system.  After this elapses
@@ -243,7 +244,7 @@ class PageBackend : public MediumBackend {
               std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500},
               std::chrono::milliseconds reaper_interval = std::chrono::milliseconds{200},
               uint64_t max_mr_bytes = kDefaultDramMaxMrBytes, std::vector<int> numa_nodes = {},
-              bool verify_crc = true);
+              bool verify_crc = false);
 
   ~PageBackend() override;
 
@@ -652,7 +653,7 @@ class PageBackend : public MediumBackend {
   int buffer_device_ = -1;
 
   // ---- integrity (see OwnershipConfig::verify_crc) ----
-  bool verify_crc_ = true;
+  bool verify_crc_ = false;
   // PageMemorySource::HostReadable, mirrored like buffer_loc_.  The TierConfig
   // constructor's buffers are the caller's host memory.
   bool host_readable_ = true;
