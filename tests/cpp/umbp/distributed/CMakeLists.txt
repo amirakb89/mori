@@ -543,6 +543,12 @@ target_link_libraries(test_page_backend PRIVATE umbp_common
 target_compile_features(test_page_backend PRIVATE cxx_std_17)
 add_test(NAME test_page_backend COMMAND test_page_backend)
 
+# Checksum at commit, verify on resolve, withdraw a copy that fails.
+add_executable(test_page_backend_integrity test_page_backend_integrity.cpp)
+target_link_libraries(test_page_backend_integrity PRIVATE umbp_common GTest::gtest_main)
+target_compile_features(test_page_backend_integrity PRIVATE cxx_std_17)
+add_test(NAME test_page_backend_integrity COMMAND test_page_backend_integrity)
+
 # BackendRegistry dispatch and the heartbeat event aggregation MediumBackend
 # absorbed from OwnedLocationSource. MockBackend is only the test double.
 add_executable(test_backend_registry test_backend_registry.cpp)

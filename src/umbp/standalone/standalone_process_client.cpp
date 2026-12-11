@@ -189,6 +189,7 @@ void ExportServerEnv(const UMBPConfig& config, const std::string& address) {
   SetEnv("UMBP_DRAM_NUMA_STRICT", config.dram.numa_strict);
   SetEnv("UMBP_DRAM_PREFAULT_THREADS", config.dram.prefault_threads);
   SetEnv("UMBP_DRAM_PREFAULT", config.dram.prefault);
+  SetEnv("UMBP_DRAM_VERIFY_CRC", config.dram.verify_crc);
   SetEnv("UMBP_DRAM_HIGH_WM", config.dram.high_watermark);
   SetEnv("UMBP_DRAM_LOW_WM", config.dram.low_watermark);
   SetEnv("UMBP_SSD_ENABLED", config.ssd.enabled);

@@ -89,6 +89,10 @@ struct UMBPDramConfig {
   // Largest piece of a host buffer registered with the NIC as one memory
   // region; a bigger buffer is registered in pieces.  0 = no limit.
   size_t max_mr_bytes = kDefaultDramMaxMrBytes;
+  // Checksum each object at commit and verify it before a read is served; a
+  // copy that fails is withdrawn and the read misses.  The SSD tier's
+  // verify_crc, for DRAM.
+  bool verify_crc = true;
 };
 
 struct UMBPIoConfig {
@@ -887,6 +891,8 @@ struct UMBPConfig {
       throw std::invalid_argument("UMBP_DRAM_PREFAULT_THREADS must be between 0 and 16");
     }
     cfg.dram.prefault = getenv_int("UMBP_DRAM_PREFAULT", cfg.dram.prefault ? 1 : 0) != 0;
+    cfg.dram.verify_crc =
+        getenv_int("UMBP_DRAM_VERIFY_CRC", cfg.dram.verify_crc ? 1 : 0) != 0;
 
     cfg.ssd.ssd_backend = getenv_str("UMBP_SSD_BACKEND", cfg.ssd.ssd_backend);
     if (cfg.ssd.ssd_backend == "file" && !std::getenv("UMBP_SSD_BACKEND") &&

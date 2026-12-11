@@ -163,7 +163,8 @@ void RegisterMoriUmbp(py::module_& m) {
       .def_readwrite("numa_strict", &UMBPDramConfig::numa_strict)
       .def_readwrite("prefault_threads", &UMBPDramConfig::prefault_threads)
       .def_readwrite("max_mr_bytes", &UMBPDramConfig::max_mr_bytes)
-      .def_readwrite("prefault", &UMBPDramConfig::prefault);
+      .def_readwrite("prefault", &UMBPDramConfig::prefault)
+      .def_readwrite("verify_crc", &UMBPDramConfig::verify_crc);
 
   py::class_<UMBPIoConfig>(m, "UMBPIoConfig")
       .def(py::init<>())

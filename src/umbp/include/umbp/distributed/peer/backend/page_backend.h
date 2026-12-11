@@ -101,6 +101,11 @@ class PageMemorySource {
   virtual mori::io::MemoryLocationType LocationType() const = 0;
   virtual int Device() const = 0;
 
+  // True iff the host may read the bytes at these buffers' bases, which is what
+  // checksumming them at commit and on resolve takes.  Not implied by
+  // LocationType: a simulated pool is CPU-typed address space with no bytes.
+  virtual bool HostReadable() const = 0;
+
   virtual const char* Name() const = 0;
 
  protected:
@@ -131,6 +136,7 @@ class HostPageMemorySource final : public PageMemorySource {
     return mori::io::MemoryLocationType::CPU;
   }
   int Device() const override { return -1; }
+  bool HostReadable() const override { return true; }
   const char* Name() const override { return "HostPageMemorySource"; }
 
  private:
@@ -182,6 +188,8 @@ class PageBackend : public MediumBackend {
     // Local host base pointer of each buffer (same order as buffer_sizes);
     // may be empty when the buffers are not addressable here.
     std::vector<void*> buffer_bases;
+    // See OwnershipConfig::verify_crc.
+    bool verify_crc = true;
   };
 
   // Ownership config: sizes only.  Init(TransferEngine*) self-allocates one
@@ -200,6 +208,10 @@ class PageBackend : public MediumBackend {
     // (UMBP_DRAM_MAX_MR_BYTES); a bigger buffer is registered in several,
     // each its own allocator buffer on the same NUMA node.  0 = no limit.
     uint64_t max_mr_bytes = kDefaultDramMaxMrBytes;
+    // Checksum each object at commit and verify it before a resolve hands it
+    // out (UMBP_DRAM_VERIFY_CRC).  A copy that fails is withdrawn: the resolve
+    // misses, and the reader falls back to another copy or recomputes.
+    bool verify_crc = true;
   };
 
   // `pending_ttl` is the only TTL in the system.  After this elapses
@@ -230,7 +242,8 @@ class PageBackend : public MediumBackend {
               std::vector<uint64_t> buffer_sizes, std::chrono::milliseconds pending_ttl,
               std::chrono::milliseconds read_lease_ttl = std::chrono::milliseconds{500},
               std::chrono::milliseconds reaper_interval = std::chrono::milliseconds{200},
-              uint64_t max_mr_bytes = kDefaultDramMaxMrBytes, std::vector<int> numa_nodes = {});
+              uint64_t max_mr_bytes = kDefaultDramMaxMrBytes, std::vector<int> numa_nodes = {},
+              bool verify_crc = true);
 
   ~PageBackend() override;
 
@@ -282,6 +295,10 @@ class PageBackend : public MediumBackend {
   std::vector<EvictResult> Evict(const std::vector<std::string>& keys) override;
 
   uint64_t PageSize() const override { return page_size_; }
+
+  // Checksum counts: what was checksummed at commit, what a resolve verified,
+  // what failed and was withdrawn, and what was served unverified.
+  std::vector<MetricSample> SampleMetrics() const override;
   std::vector<BufferMemoryDescBytes> AllBufferDescs() const override;
 
   size_t BufferCount() const override { return buffer_refs_.size(); }
@@ -381,6 +398,10 @@ class PageBackend : public MediumBackend {
     // while holding only a shared lock on mutex_.
     std::list<std::string>::iterator lru_it{};
     bool in_lru = false;
+    // ObjectChecksum(key, value), taken at commit.  Empty when verification was
+    // off at commit or the pages cannot be read from the host: the copy is then
+    // served unverified.
+    std::optional<uint32_t> checksum;
 
     // std::atomic is neither copyable nor movable, but OwnedSlot is stored by
     // value in owned_ and moved into place on commit, so the moves are spelled
@@ -393,7 +414,8 @@ class PageBackend : public MediumBackend {
           hold(std::move(other.hold)),
           generation(other.generation),
           lru_it(other.lru_it),
-          in_lru(other.in_lru) {}
+          in_lru(other.in_lru),
+          checksum(other.checksum) {}
     OwnedSlot& operator=(OwnedSlot&& other) noexcept {
       if (this == &other) return *this;
       pages = std::move(other.pages);
@@ -404,6 +426,7 @@ class PageBackend : public MediumBackend {
       generation = other.generation;
       lru_it = other.lru_it;
       in_lru = other.in_lru;
+      checksum = other.checksum;
       return *this;
     }
     OwnedSlot(const OwnedSlot&) = delete;
@@ -426,7 +449,44 @@ class PageBackend : public MediumBackend {
 
   AllocateResult AllocateLocked(const std::string& key, uint64_t size,
                                 int preferred_numa_node = -1);
-  bool CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed);
+  bool CommitLocked(uint64_t slot_id, const std::string& key, uint64_t& bytes_committed,
+                    std::optional<uint32_t> checksum = std::nullopt);
+
+  // ---- integrity (see OwnershipConfig::verify_crc) ----
+
+  // ObjectChecksum over `pages`, the first `size` bytes in object order.
+  // Empty when verification is off or a page's buffer is not host-readable
+  // (HBM).  Reads the pages without the lock: the caller must hold them still,
+  // as a pending slot, a hold, a lease or a pin does.
+  std::optional<uint32_t> ChecksumPages(const std::string& key,
+                                        const std::vector<PageLocation>& pages,
+                                        uint64_t size) const;
+
+  // The checksum each slot in `slot_ids` would commit with, taken outside the
+  // lock.  Parallel to `slot_ids`; empty for an unknown slot.
+  std::vector<std::optional<uint32_t>> ChecksumPendingSlots(
+      const std::vector<uint64_t>& slot_ids, const std::vector<std::string>& keys) const;
+
+  // Check every found entry of `out` against `expected` (taken with the entry,
+  // under the same lock).  A mismatch is withdrawn and its entry turned into a
+  // miss.  Call without mutex_ held; the entries' holds and leases keep their
+  // pages still while their bytes are read.
+  void VerifyResolved(const std::vector<std::string>& keys,
+                      const std::vector<std::optional<uint32_t>>& expected,
+                      std::vector<ResolvedEntry>* out);
+
+  // Caller MUST hold `mutex_` exclusively.  Withdraw the copy of `key` stamped
+  // `generation`: it stops resolving at once and a REMOVE goes to the master,
+  // but its pages are freed only once no lease, local reader or migration pin
+  // still covers them.  Evict() would refuse exactly those, which is why a bad
+  // copy is not evicted.  False if that copy is already gone.
+  bool QuarantineLocked(const std::string& key, uint64_t generation);
+
+  // Free `pages` now if nothing still reads them, else defer them to the reaper.
+  // Caller MUST hold `mutex_` exclusively.
+  void FreeOrDeferLocked(const std::string& key, std::vector<PageLocation> pages,
+                         int64_t lease_ns, std::shared_ptr<const void> hold,
+                         uint64_t pin_token);
   bool AbortLocked(uint64_t slot_id);
 
   // Single entry point for appending to the event outbox; when the outbox
@@ -486,6 +546,9 @@ class PageBackend : public MediumBackend {
     std::vector<PageLocation> pages;
     std::chrono::steady_clock::time_point release_at;
     std::shared_ptr<const void> hold;
+    // Nonzero: a migration pinned these pages when they were withdrawn, and
+    // they stay until pins_ no longer holds this token for the key.
+    uint64_t pin_token = 0;
   };
 
   TierType tier_;
@@ -582,6 +645,18 @@ class PageBackend : public MediumBackend {
   // for both constructors and so cannot reach through source_ unconditionally.
   mori::io::MemoryLocationType buffer_loc_ = mori::io::MemoryLocationType::CPU;
   int buffer_device_ = -1;
+
+  // ---- integrity (see OwnershipConfig::verify_crc) ----
+  bool verify_crc_ = true;
+  // PageMemorySource::HostReadable, mirrored like buffer_loc_.  The TierConfig
+  // constructor's buffers are the caller's host memory.
+  bool host_readable_ = true;
+  std::atomic<uint64_t> checksum_put_{0};
+  std::atomic<uint64_t> checksum_put_bytes_{0};
+  std::atomic<uint64_t> checksum_get_ok_{0};
+  std::atomic<uint64_t> checksum_get_bytes_{0};
+  std::atomic<uint64_t> checksum_get_mismatch_{0};
+  std::atomic<uint64_t> checksum_get_unverified_{0};
 
   bool owns_memory_ = false;  // true once Init() has self-allocated
   std::vector<TransferRef> owned_refs_;

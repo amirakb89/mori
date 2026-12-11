@@ -66,6 +66,7 @@ class HbmPageMemorySource final : public PageMemorySource {
     return mori::io::MemoryLocationType::GPU;
   }
   int Device() const override { return device_; }
+  bool HostReadable() const override { return false; }
   const char* Name() const override { return "HbmPageMemorySource"; }
 
  private:
