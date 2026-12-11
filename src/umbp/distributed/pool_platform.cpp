@@ -153,7 +153,8 @@ class RealPoolPlatform final : public PoolPlatform {
                                                                         : Allocation::kHip;
         return MakeHbmBackend(page_size, config.hbm.device, config.hbm.buffer_sizes,
                               /*pending_ttl=*/std::chrono::milliseconds{30000},
-                              /*read_lease_ttl=*/DramReadLeaseTtl(), allocation);
+                              /*read_lease_ttl=*/DramReadLeaseTtl(), allocation,
+                              config.hbm.verify_crc);
       }
       case TierType::SSD: {
         SsdBackend::Config ssd_cfg;

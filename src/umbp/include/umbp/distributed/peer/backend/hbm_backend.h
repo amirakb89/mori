@@ -67,6 +67,11 @@ class HbmPageMemorySource final : public PageMemorySource {
   }
   int Device() const override { return device_; }
   bool HostReadable() const override { return false; }
+  // On the GPU that holds them, one kernel launch per batch (device_checksum.h):
+  // the bytes never cross to the host.
+  bool ObjectChecksums(const std::vector<const std::string*>& keys,
+                       const std::vector<std::vector<DeviceChecksumPiece>>& values,
+                       std::vector<uint32_t>* out) const override;
   const char* Name() const override { return "HbmPageMemorySource"; }
 
  private:
@@ -88,6 +93,7 @@ class HbmPageMemorySource final : public PageMemorySource {
 std::unique_ptr<MediumBackend> MakeHbmBackend(
     uint64_t page_size, int device, std::vector<uint64_t> buffer_sizes,
     std::chrono::milliseconds pending_ttl, std::chrono::milliseconds read_lease_ttl,
-    HbmPageMemorySource::Allocation allocation = HbmPageMemorySource::Allocation::kHip);
+    HbmPageMemorySource::Allocation allocation = HbmPageMemorySource::Allocation::kHip,
+    bool verify_crc = false);
 
 }  // namespace mori::umbp

@@ -411,9 +411,18 @@ inline CacheRemoteRangeFetches EffectiveCacheRemoteRangeFetches(
 // dimension the way host memory does, so there is nothing else to expose.
 // No `enabled` flag: UMBPDistributedConfig::medium is the single selector,
 // and these knobs are read only when it names HBM.
+// UMBP_HBM_VERIFY_CRC = 0 | 1, the default of UMBPHbmConfig::verify_crc.
+inline bool HbmVerifyCrcFromEnvironment() {
+  const char* value = std::getenv("UMBP_HBM_VERIFY_CRC");
+  return value != nullptr && std::string(value) != "" && std::string(value) != "0";
+}
+
 struct UMBPHbmConfig {
   int device = 0;               // GPU ordinal the pool is allocated on
   uint64_t capacity_bytes = 0;  // single-buffer pool size
+  // UMBPDramConfig::verify_crc for HBM objects, checksummed on their GPU (one
+  // kernel launch per batch).  Off by default, like DRAM.
+  bool verify_crc = HbmVerifyCrcFromEnvironment();
 };
 
 // The one storage medium a legacy distributed node serves.

@@ -259,7 +259,8 @@ void RegisterMoriUmbp(py::module_& m) {
   py::class_<UMBPHbmConfig>(m, "UMBPHbmConfig")
       .def(py::init<>())
       .def_readwrite("device", &UMBPHbmConfig::device)
-      .def_readwrite("capacity_bytes", &UMBPHbmConfig::capacity_bytes);
+      .def_readwrite("capacity_bytes", &UMBPHbmConfig::capacity_bytes)
+      .def_readwrite("verify_crc", &UMBPHbmConfig::verify_crc);
 
   py::class_<UMBPDistributedConfig>(m, "UMBPDistributedConfig")
       .def(py::init<>())

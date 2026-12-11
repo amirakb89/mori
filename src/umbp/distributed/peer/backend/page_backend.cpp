@@ -872,32 +872,89 @@ bool PageBackend::HasActivePinLocked(const std::string& key) const {
 //  Integrity (checksum at commit, verify before a resolve hands bytes out)
 // ---------------------------------------------------------------------------
 
+std::vector<std::optional<uint32_t>> PageBackend::ChecksumObjects(
+    const std::vector<const std::string*>& keys,
+    const std::vector<const std::vector<PageLocation>*>& pages,
+    const std::vector<uint64_t>& sizes) const {
+  std::vector<std::optional<uint32_t>> out(keys.size());
+  if (!verify_crc_) return out;
+  const auto readable = [&](size_t i) {
+    if (pages[i] == nullptr || !SizeMatchesAllocation(sizes[i], pages[i]->size(), page_size_)) {
+      return false;
+    }
+    for (const PageLocation& page : *pages[i]) {
+      if (page.buffer_index >= buffer_bases_.size() || buffer_bases_[page.buffer_index] == nullptr) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const auto page_bytes = [&](size_t i, size_t j) {
+    const auto* base = static_cast<const uint8_t*>(buffer_bases_[(*pages[i])[j].buffer_index]);
+    return std::make_pair(
+        base + PageOffset((*pages[i])[j], page_size_),
+        LogicalPageBytes(j, pages[i]->size(), page_size_, static_cast<size_t>(sizes[i])));
+  };
+
+  if (host_readable_) {
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (!readable(i)) continue;
+      ObjectChecksumBuilder builder(*keys[i]);
+      for (size_t j = 0; j < pages[i]->size(); ++j) {
+        const auto [data, bytes] = page_bytes(i, j);
+        builder.Update(data, bytes);
+      }
+      out[i] = builder.Finish();
+    }
+    return out;
+  }
+
+  // Bytes the host cannot read are checksummed where they are, the whole batch
+  // at once (one GPU launch for HBM).  Pages that follow each other in a
+  // buffer go as one piece.
+  if (source_ == nullptr) return out;
+  std::vector<size_t> index;
+  std::vector<const std::string*> medium_keys;
+  std::vector<std::vector<DeviceChecksumPiece>> values;
+  for (size_t i = 0; i < keys.size(); ++i) {
+    if (!readable(i)) continue;
+    std::vector<DeviceChecksumPiece> pieces;
+    for (size_t j = 0; j < pages[i]->size(); ++j) {
+      const auto [data, bytes] = page_bytes(i, j);
+      if (!pieces.empty() &&
+          static_cast<const uint8_t*>(pieces.back().data) + pieces.back().bytes == data) {
+        pieces.back().bytes += bytes;
+      } else {
+        pieces.push_back(DeviceChecksumPiece{data, bytes});
+      }
+    }
+    index.push_back(i);
+    medium_keys.push_back(keys[i]);
+    values.push_back(std::move(pieces));
+  }
+  std::vector<uint32_t> sums;
+  if (index.empty() || !source_->ObjectChecksums(medium_keys, values, &sums) ||
+      sums.size() != index.size()) {
+    return out;
+  }
+  for (size_t j = 0; j < index.size(); ++j) out[index[j]] = sums[j];
+  return out;
+}
+
 std::optional<uint32_t> PageBackend::ChecksumPages(const std::string& key,
                                                    const std::vector<PageLocation>& pages,
                                                    uint64_t size) const {
-  // Host-readable pages only: an HBM pool's bases are device pointers, a
-  // simulated pool's are PROT_NONE.
-  if (!verify_crc_ || !host_readable_) return std::nullopt;
-  if (!SizeMatchesAllocation(size, pages.size(), page_size_)) return std::nullopt;
-  ObjectChecksumBuilder builder(key);
-  for (size_t i = 0; i < pages.size(); ++i) {
-    const PageLocation& page = pages[i];
-    if (page.buffer_index >= buffer_bases_.size() || buffer_bases_[page.buffer_index] == nullptr) {
-      return std::nullopt;
-    }
-    const auto* base = static_cast<const uint8_t*>(buffer_bases_[page.buffer_index]);
-    builder.Update(base + PageOffset(page, page_size_),
-                   LogicalPageBytes(i, pages.size(), page_size_, static_cast<size_t>(size)));
-  }
-  return builder.Finish();
+  return ChecksumObjects({&key}, {&pages}, {size}).front();
+}
+
+bool PageBackend::CanChecksum() const {
+  return verify_crc_ && (host_readable_ || source_ != nullptr);
 }
 
 std::vector<std::optional<uint32_t>> PageBackend::ChecksumPendingSlots(
     const std::vector<uint64_t>& slot_ids, const std::vector<std::string>& keys) const {
   std::vector<std::optional<uint32_t>> out(slot_ids.size());
-  if (!verify_crc_ || !host_readable_ || slot_ids.empty()) {
-    return out;
-  }
+  if (!CanChecksum() || slot_ids.empty()) return out;
   // Page lists copied under the lock, bytes read outside it.  A slot's pages
   // are its own for as long as it stays in pending_, and slot ids are never
   // reused, so a slot CommitLocked still finds is the one these bytes came from.
@@ -913,35 +970,59 @@ std::vector<std::optional<uint32_t>> PageBackend::ChecksumPendingSlots(
       sizes[i] = it->second.size;
     }
   }
+  std::vector<size_t> index;
+  std::vector<const std::string*> batch_keys;
+  std::vector<const std::vector<PageLocation>*> batch_pages;
+  std::vector<uint64_t> batch_sizes;
   for (size_t i = 0; i < slot_ids.size() && i < keys.size(); ++i) {
-    if (!pages[i].empty()) out[i] = ChecksumPages(keys[i], pages[i], sizes[i]);
+    if (pages[i].empty()) continue;
+    index.push_back(i);
+    batch_keys.push_back(&keys[i]);
+    batch_pages.push_back(&pages[i]);
+    batch_sizes.push_back(sizes[i]);
   }
+  const auto sums = ChecksumObjects(batch_keys, batch_pages, batch_sizes);
+  for (size_t j = 0; j < index.size(); ++j) out[index[j]] = sums[j];
   return out;
 }
 
 void PageBackend::VerifyResolved(const std::vector<std::string>& keys,
                                  const std::vector<std::optional<uint32_t>>& expected,
                                  std::vector<ResolvedEntry>* out) {
-  std::vector<size_t> bad;
-  std::vector<uint32_t> bad_actual;
+  // One batch, so a medium that checksums elsewhere (HBM) does it in one go.
+  std::vector<size_t> checked;
+  std::vector<const std::string*> batch_keys;
+  std::vector<const std::vector<PageLocation>*> batch_pages;
+  std::vector<uint64_t> batch_sizes;
   for (size_t i = 0; i < out->size() && i < expected.size(); ++i) {
     const ResolvedEntry& entry = (*out)[i];
     if (EffectiveResolveOutcome(entry) != ResolveOutcome::kFound) continue;
-    // No checksum was taken at commit (verification off then, or pages the
-    // host cannot read): served as before, and counted.
-    const std::optional<uint32_t> actual =
-        expected[i] ? ChecksumPages(keys[i], entry.pages, entry.size) : std::nullopt;
-    if (!actual) {
+    // No checksum was taken at commit (verification off then): served as
+    // before, and counted.
+    if (!expected[i]) {
       checksum_get_unverified_.fetch_add(1, std::memory_order_relaxed);
       continue;
     }
-    if (*actual == *expected[i]) {
+    checked.push_back(i);
+    batch_keys.push_back(&keys[i]);
+    batch_pages.push_back(&entry.pages);
+    batch_sizes.push_back(entry.size);
+  }
+  const auto actual = ChecksumObjects(batch_keys, batch_pages, batch_sizes);
+
+  std::vector<size_t> bad;
+  std::vector<uint32_t> bad_actual;
+  for (size_t j = 0; j < checked.size(); ++j) {
+    const size_t i = checked[j];
+    if (!actual[j]) {
+      checksum_get_unverified_.fetch_add(1, std::memory_order_relaxed);
+    } else if (*actual[j] == *expected[i]) {
       checksum_get_ok_.fetch_add(1, std::memory_order_relaxed);
-      checksum_get_bytes_.fetch_add(entry.size, std::memory_order_relaxed);
-      continue;
+      checksum_get_bytes_.fetch_add((*out)[i].size, std::memory_order_relaxed);
+    } else {
+      bad.push_back(i);
+      bad_actual.push_back(*actual[j]);
     }
-    bad.push_back(i);
-    bad_actual.push_back(*actual);
   }
   if (bad.empty()) return;
 

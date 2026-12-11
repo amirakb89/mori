@@ -629,6 +629,13 @@ target_link_libraries(test_hbm_backend PRIVATE umbp_common hip::host
 target_compile_features(test_hbm_backend PRIVATE cxx_std_17)
 add_test(NAME test_hbm_backend COMMAND test_hbm_backend)
 
+# HBM objects checksummed on their GPU: the GPU sum equals the host's, a flipped
+# bit is withdrawn, a move's expected checksum is checked; prints the verify cost.
+add_executable(test_hbm_integrity test_hbm_integrity.cpp)
+target_link_libraries(test_hbm_integrity PRIVATE umbp_common hip::host GTest::gtest_main)
+target_compile_features(test_hbm_integrity PRIVATE cxx_std_17)
+add_test(NAME test_hbm_integrity COMMAND test_hbm_integrity)
+
 # test_hbm_copy_hsa — the SDMA batch copy (UMBP_HBM_COPY_HSA): fragment batches
 # over one op's entries, host <-> GPU and GPU <-> GPU, and HbmCopyEngine taking plans
 # through it.  Its own main sets the environment ROCr reads at initialisation.

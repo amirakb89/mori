@@ -38,6 +38,7 @@
 
 #include "mori/io/engine.hpp"
 #include "umbp/common/config.h"
+#include "umbp/common/device_checksum.h"
 #include "umbp/distributed/peer/backend/medium_backend.h"
 #include "umbp/distributed/peer/backend/page_pool.h"
 #include "umbp/distributed/peer/backend/peer_page_allocator.h"
@@ -105,6 +106,16 @@ class PageMemorySource {
   // checksumming them at commit and on resolve takes.  Not implied by
   // LocationType: a simulated pool is CPU-typed address space with no bytes.
   virtual bool HostReadable() const = 0;
+
+  // ObjectChecksum (umbp/common/checksum.h) of objects whose values sit in this
+  // medium's buffers when the host cannot read them (HostReadable false),
+  // computed where the bytes are; each value as its pieces in object order.
+  // False when this medium cannot: those objects are then served unverified.
+  virtual bool ObjectChecksums(const std::vector<const std::string*>& /*keys*/,
+                               const std::vector<std::vector<DeviceChecksumPiece>>& /*values*/,
+                               std::vector<uint32_t>* /*out*/) const {
+    return false;
+  }
 
   virtual const char* Name() const = 0;
 
@@ -460,13 +471,21 @@ class PageBackend : public MediumBackend {
 
   // ---- integrity (see OwnershipConfig::verify_crc) ----
 
-  // ObjectChecksum over `pages`, the first `size` bytes in object order.
-  // Empty when verification is off or a page's buffer is not host-readable
-  // (HBM).  Reads the pages without the lock: the caller must hold them still,
-  // as a pending slot, a hold, a lease or a pin does.
+  // ObjectChecksum of each object: keys[i]'s value is the first sizes[i] bytes
+  // of *pages[i], in object order.  Host-readable buffers are read here; any
+  // others go to the medium (PageMemorySource::ObjectChecksums) as one batch.
+  // Empty for an object that cannot be checksummed, and for all of them when
+  // verification is off.  Reads the pages without the lock: the caller must
+  // hold them still, as a pending slot, a hold, a lease or a pin does.
+  std::vector<std::optional<uint32_t>> ChecksumObjects(
+      const std::vector<const std::string*>& keys,
+      const std::vector<const std::vector<PageLocation>*>& pages,
+      const std::vector<uint64_t>& sizes) const;
   std::optional<uint32_t> ChecksumPages(const std::string& key,
                                         const std::vector<PageLocation>& pages,
                                         uint64_t size) const;
+  // Verification is on and this medium's bytes can be checksummed somewhere.
+  bool CanChecksum() const;
 
   // The checksum each slot in `slot_ids` would commit with, taken outside the
   // lock.  Parallel to `slot_ids`; empty for an unknown slot.

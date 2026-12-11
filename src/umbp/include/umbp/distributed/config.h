@@ -190,6 +190,7 @@ struct HbmOwnershipConfig {
   // whichever thread allocates first (see HbmPageMemorySource).
   int device = 0;
   std::vector<uint64_t> buffer_sizes;
+  bool verify_crc = false;  // see UMBPHbmConfig
 };
 
 // SSD-tier construction parameters lowered from the user-facing UMBPConfig.
@@ -425,6 +426,7 @@ inline PoolClientConfig ToPoolClientConfig(const UMBPDistributedConfig& dc,
   // hipMalloc'd memory), so it can be lowered directly here instead of via a
   // caller-supplied parameter.
   pc.hbm.device = dc.hbm.device;
+  pc.hbm.verify_crc = dc.hbm.verify_crc;
   if (dc.hbm.capacity_bytes > 0) pc.hbm.buffer_sizes = {dc.hbm.capacity_bytes};
   pc.local_evict_high_watermark = dram_high_watermark;
   pc.local_evict_low_watermark = dram_low_watermark;
