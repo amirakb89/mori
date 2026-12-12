@@ -38,19 +38,25 @@ struct DeviceChecksumPiece {
 // number the host computes over the same bytes, so an HBM object's checksum is
 // comparable with its DRAM or SSD copy's.
 //
-// One kernel launch for the whole batch.  Every thread takes a 1 KiB chunk,
-// computes its CRC from a zero state, shifts it by the bytes that follow it in
-// the object, and XORs it into the object's result -- CRC is linear, so the
-// pieces add up to the whole.  The host then folds in the key and the initial
-// state.  The bytes never leave the GPU, unlike staging them to host memory
-// for a CPU checksum, and a batch costs one launch rather than one copy and
-// one CPU pass per object.
+// One kernel launch for the whole batch.  Every thread takes a 256-byte chunk,
+// computes its CRC from a zero register, and a block merges its chunks with
+// precomputed powers of x -- CRC is linear, so the pieces add up to the whole.
+// The host then folds in the key and the initial register.  The bytes never
+// leave the GPU.
 //
-// Thread-safe; a calling thread keeps a stream and device scratch per device.
-// False, with `out` untouched, if the work could not be issued: the caller
-// then has no checksum for these objects.
+// Thread-safe; a calling thread keeps a stream and scratch per device.  False,
+// with `out` untouched, if the work could not be issued: the caller then has
+// no checksum for these objects.
 bool DeviceObjectChecksums(int device, const std::vector<const std::string*>& keys,
                            const std::vector<std::vector<DeviceChecksumPiece>>& values,
                            std::vector<uint32_t>* out);
+
+// The same checksums the way Mooncake Store checksums GPU buffers: copy each
+// value to pinned host memory in 8 MiB pieces and checksum it on the CPU, one
+// piece after another.  Kept as the baseline the kernel is measured against
+// (UMBP_HBM_CHECKSUM_PATH=host).  Same contract as DeviceObjectChecksums.
+bool HostStagedObjectChecksums(int device, const std::vector<const std::string*>& keys,
+                               const std::vector<std::vector<DeviceChecksumPiece>>& values,
+                               std::vector<uint32_t>* out);
 
 }  // namespace mori::umbp

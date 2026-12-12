@@ -122,12 +122,70 @@ TEST(HbmIntegrity, GpuChecksumEqualsHostChecksum) {
     values.push_back(std::move(pieces));
     expected.push_back(builder.Finish());
   }
-  std::vector<uint32_t> got;
-  ASSERT_TRUE(DeviceObjectChecksums(0, keys, values, &got));
-  ASSERT_EQ(got.size(), expected.size());
-  for (size_t i = 0; i < expected.size(); ++i) {
-    EXPECT_EQ(got[i], expected[i]) << "shape '" << shapes[i].key << "'";
+  for (bool gpu : {true, false}) {
+    std::vector<uint32_t> got;
+    ASSERT_TRUE(gpu ? DeviceObjectChecksums(0, keys, values, &got)
+                    : HostStagedObjectChecksums(0, keys, values, &got));
+    ASSERT_EQ(got.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(got[i], expected[i]) << (gpu ? "gpu" : "host-staged") << " shape '"
+                                     << shapes[i].key << "'";
+    }
   }
+  (void)hipFree(device);
+}
+
+// The two ways to checksum GPU-resident objects, on the same 64 x 2 MiB: the
+// kernel, and Mooncake's (copy to pinned host memory, CPU checksum), with the
+// CPU checksum of the same bytes already in host memory as a reference.
+// Printed, not asserted: numbers for choosing the default.
+TEST(HbmIntegrity, ChecksumPathCost) {
+  if (!HaveGpu()) GTEST_SKIP() << "no GPU visible";
+  ASSERT_EQ(hipSetDevice(0), hipSuccess);
+  constexpr size_t kObject = 2ULL << 20;
+  constexpr int kObjects = 64;
+  const auto host = RandomBytes(kObjects * kObject, 5);
+  uint8_t* device = nullptr;
+  ASSERT_EQ(hipMalloc(reinterpret_cast<void**>(&device), host.size()), hipSuccess);
+  ASSERT_EQ(hipMemcpy(device, host.data(), host.size(), hipMemcpyHostToDevice), hipSuccess);
+  std::vector<std::string> names;
+  for (int i = 0; i < kObjects; ++i) names.push_back("k" + std::to_string(i));
+  std::vector<const std::string*> keys;
+  std::vector<std::vector<DeviceChecksumPiece>> values;
+  for (int i = 0; i < kObjects; ++i) {
+    keys.push_back(&names[i]);
+    values.push_back({DeviceChecksumPiece{device + i * kObject, kObject}});
+  }
+
+  const auto median_ms = [](auto&& fn) {
+    std::vector<double> t;
+    for (int it = 0; it < 25; ++it) {
+      const auto t0 = std::chrono::steady_clock::now();
+      fn();
+      if (it >= 5) t.push_back(std::chrono::duration<double, std::milli>(
+                                   std::chrono::steady_clock::now() - t0)
+                                   .count());
+    }
+    std::sort(t.begin(), t.end());
+    return t[t.size() / 2];
+  };
+  std::vector<uint32_t> out;
+  const std::vector<const std::string*> one_key = {keys[0]};
+  const std::vector<std::vector<DeviceChecksumPiece>> one_value = {values[0]};
+  const double gpu_batch = median_ms([&] { ASSERT_TRUE(DeviceObjectChecksums(0, keys, values, &out)); });
+  const double gpu_one = median_ms([&] { ASSERT_TRUE(DeviceObjectChecksums(0, one_key, one_value, &out)); });
+  const double host_batch =
+      median_ms([&] { ASSERT_TRUE(HostStagedObjectChecksums(0, keys, values, &out)); });
+  const double host_one =
+      median_ms([&] { ASSERT_TRUE(HostStagedObjectChecksums(0, one_key, one_value, &out)); });
+  volatile uint32_t sink = 0;
+  const double cpu_batch = median_ms([&] {
+    for (int i = 0; i < kObjects; ++i) sink ^= ObjectChecksum(names[i], host.data() + i * kObject, kObject);
+  });
+  std::printf(
+      "HBM_PATH_COST 64x2MiB batch: gpu kernel %.3f ms, host-staged (Mooncake-style) %.3f ms, "
+      "cpu on host bytes %.3f ms;  one 2MiB object: gpu %.1f us, host-staged %.1f us\n",
+      gpu_batch, host_batch, cpu_batch, gpu_one * 1e3, host_one * 1e3);
   (void)hipFree(device);
 }
 

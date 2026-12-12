@@ -32,25 +32,39 @@
 namespace mori::umbp {
 namespace {
 
-// Short enough that one 2 MiB object is 2048 threads, so even a lone object
-// fills the GPU; each thread's CRC is a dependent chain of table lookups, so
-// its length is the kernel's latency.
-constexpr uint32_t kChunkBytes = 1024;
-constexpr unsigned kThreadsPerBlock = 256;
 constexpr uint32_t kCrc32cPoly = 0x82F63B78u;
 
-struct ChunkItem {
+// ---------------------------------------------------------------------------
+//  On the GPU
+//
+//  A block takes up to kThreadsPerBlock consecutive kChunkBytes chunks of one
+//  piece; a thread takes one chunk.  Each thread computes its chunk's CRC from
+//  a zero register, four bytes a step through four tables in shared memory
+//  (64 dependent steps for 256 bytes), then moves it to the end of the
+//  block's run with one multiply by a precomputed power.  The block XORs those
+//  together and one thread moves the result to the end of the object and
+//  folds it into the object's register.  CRC is linear, so the registers are
+//  exactly what one pass over each object would leave.
+// ---------------------------------------------------------------------------
+
+constexpr uint32_t kChunkBytes = 256;
+constexpr unsigned kThreadsPerBlock = 256;
+
+struct PieceDesc {
   const uint8_t* data;
-  uint64_t after;   // bytes of the object's value that follow this chunk
-  uint32_t bytes;   // <= kChunkBytes
-  uint32_t object;  // index into the results
+  uint64_t bytes;
+  uint64_t after;        // bytes of the object's value after this piece
+  uint32_t object;       // index into the registers
+  uint32_t first_block;  // this piece's first block in the grid
 };
 
-struct ShiftPowers {
-  uint32_t entry[kCrc32cShiftPowers];
+// chunk[k] = x^(8 * kChunkBytes * k): moves a chunk k whole chunks right.
+// shift[j] = x^(8 * 2^j): Crc32cShift's factors, for the per-block move.
+struct Powers {
+  uint32_t chunk[kThreadsPerBlock];
+  uint32_t shift[kCrc32cShiftPowers];
 };
 
-// a * b mod P, reflected; the host's MultModP (checksum.cpp).
 __device__ uint32_t MultModP(uint32_t a, uint32_t b) {
   uint32_t m = 1u << 31;
   uint32_t p = 0;
@@ -65,82 +79,201 @@ __device__ uint32_t MultModP(uint32_t a, uint32_t b) {
   return p;
 }
 
-// Crc32cShift (checksum.h) on the device.
-__device__ uint32_t Shift(uint32_t crc, uint64_t len, const ShiftPowers& powers) {
+__device__ uint32_t Shift(uint32_t crc, uint64_t len, const uint32_t* shift) {
   uint32_t p = 1u << 31;  // x^0
   for (int j = 0; len != 0; ++j, len >>= 1) {
-    if (len & 1) p = MultModP(powers.entry[j], p);
+    if (len & 1) p = MultModP(shift[j], p);
   }
   return MultModP(p, crc);
 }
 
-__global__ void ObjectChecksumKernel(const ChunkItem* __restrict__ items, size_t count,
-                                     uint32_t* __restrict__ registers, ShiftPowers powers) {
-  __shared__ uint32_t table[256];
-  for (unsigned i = threadIdx.x; i < 256; i += blockDim.x) {
+__global__ void ObjectChecksumKernel(const PieceDesc* __restrict__ pieces, uint32_t piece_count,
+                                     uint32_t* __restrict__ registers,
+                                     const Powers* __restrict__ powers) {
+  __shared__ uint32_t table[4][256];
+  __shared__ uint32_t partial[kThreadsPerBlock];
+  {
+    const unsigned i = threadIdx.x;  // kThreadsPerBlock == 256: one entry each
     uint32_t c = i;
     for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (kCrc32cPoly & (0u - (c & 1u)));
-    table[i] = c;
+    table[0][i] = c;
+    __syncthreads();
+    for (int t = 1; t < 4; ++t) {
+      c = (c >> 8) ^ table[0][c & 0xFFu];
+      table[t][i] = c;
+    }
+    __syncthreads();
   }
-  __syncthreads();
 
-  const size_t index = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (index >= count) return;
-  const ChunkItem item = items[index];
-  const uint8_t* p = item.data;
-  uint32_t n = item.bytes;
-  uint32_t crc = 0;  // from a zero register: the chunk's own term
-  if ((reinterpret_cast<uintptr_t>(p) & 15) == 0) {
-    for (; n >= 16; n -= 16, p += 16) {
-      const uint4 v = *reinterpret_cast<const uint4*>(p);
-      for (uint32_t word : {v.x, v.y, v.z, v.w}) {
-        for (int b = 0; b < 32; b += 8) crc = (crc >> 8) ^ table[(crc ^ (word >> b)) & 0xFFu];
+  // The block's piece: the last whose first_block is <= blockIdx.x.
+  uint32_t lo = 0, hi = piece_count;
+  while (hi - lo > 1) {
+    const uint32_t mid = (lo + hi) / 2;
+    if (pieces[mid].first_block <= blockIdx.x) lo = mid; else hi = mid;
+  }
+  const PieceDesc piece = pieces[lo];
+  const uint64_t run_start =
+      static_cast<uint64_t>(blockIdx.x - piece.first_block) * kThreadsPerBlock * kChunkBytes;
+  const uint64_t run_bytes =
+      std::min<uint64_t>(static_cast<uint64_t>(kThreadsPerBlock) * kChunkBytes, piece.bytes - run_start);
+  const uint32_t chunks = static_cast<uint32_t>((run_bytes + kChunkBytes - 1) / kChunkBytes);
+  // Every chunk is whole except perhaps the run's last, whose length moves the
+  // others' distance to the run's end by the same amount for all of them.
+  const uint32_t last_bytes = static_cast<uint32_t>(run_bytes - (chunks - 1) * kChunkBytes);
+
+  uint32_t contribution = 0;
+  if (threadIdx.x < chunks) {
+    const uint8_t* p = piece.data + run_start + threadIdx.x * kChunkBytes;
+    uint32_t n = threadIdx.x + 1 == chunks ? last_bytes : kChunkBytes;
+    uint32_t crc = 0;
+    if ((reinterpret_cast<uintptr_t>(p) & 3) == 0) {
+      for (; n >= 4; n -= 4, p += 4) {
+        crc ^= *reinterpret_cast<const uint32_t*>(p);
+        crc = table[3][crc & 0xFFu] ^ table[2][(crc >> 8) & 0xFFu] ^
+              table[1][(crc >> 16) & 0xFFu] ^ table[0][crc >> 24];
       }
     }
+    for (; n != 0; --n) crc = (crc >> 8) ^ table[0][(crc ^ *p++) & 0xFFu];
+    // Whole chunks between this one and the run's last chunk.
+    if (threadIdx.x + 1 < chunks) {
+      contribution = MultModP(powers->chunk[chunks - 2 - threadIdx.x], crc);
+    } else {
+      contribution = crc;
+    }
   }
-  for (; n != 0; --n) crc = (crc >> 8) ^ table[(crc ^ *p++) & 0xFFu];
-  atomicXor(&registers[item.object], Shift(crc, item.after, powers));
+  // Separate the last chunk so the others can be moved past it together.
+  const bool is_last = threadIdx.x + 1 == chunks;
+  partial[threadIdx.x] = is_last ? 0 : contribution;
+  __syncthreads();
+  for (unsigned stride = kThreadsPerBlock / 2; stride > 0; stride /= 2) {
+    if (threadIdx.x < stride) partial[threadIdx.x] ^= partial[threadIdx.x + stride];
+    __syncthreads();
+  }
+  if (is_last) {
+    // The other chunks sit last_bytes further from the run's end; then the
+    // whole run moves past the rest of the piece and of the object.
+    const uint32_t run = Shift(partial[0], last_bytes, powers->shift) ^ contribution;
+    const uint64_t after_run = piece.after + (piece.bytes - run_start - run_bytes);
+    atomicXor(&registers[piece.object], Shift(run, after_run, powers->shift));
+  }
 }
 
 // Per thread and device, grown as needed and never freed: releasing HIP
 // resources from a static destructor races with runtime teardown (as in
 // device_gather.hip), and the threads that call in are a bounded pool.
+// Descriptors and results go through pinned host memory, so the copies are
+// real DMA rather than staged through a driver bounce buffer.
 struct Scratch {
   hipStream_t stream = nullptr;
-  ChunkItem* items = nullptr;
-  size_t item_capacity = 0;
+  Powers* powers = nullptr;  // device, uploaded once
+  PieceDesc* host_pieces = nullptr;
+  PieceDesc* pieces = nullptr;
+  size_t piece_capacity = 0;
+  uint32_t* host_registers = nullptr;
   uint32_t* registers = nullptr;
   size_t register_capacity = 0;
+  // The host path's pinned staging (Mooncake's PinnedBufferPool, one per
+  // thread here).
+  uint8_t* staging = nullptr;
 };
 
-Scratch* ScratchFor(int device, size_t items, size_t objects) {
+constexpr size_t kStagingBytes = 8ULL << 20;
+
+template <class T>
+bool Grow(T** host, T** device, size_t* capacity, size_t need) {
+  if (*capacity >= need) return true;
+  if (*host != nullptr) (void)hipHostFree(*host);
+  if (*device != nullptr) (void)hipFree(*device);
+  *host = nullptr;
+  *device = nullptr;
+  *capacity = 0;
+  const size_t n = std::max<size_t>(need * 2, 256);
+  if (hipHostMalloc(reinterpret_cast<void**>(host), n * sizeof(T), hipHostMallocDefault) !=
+          hipSuccess ||
+      hipMalloc(reinterpret_cast<void**>(device), n * sizeof(T)) != hipSuccess) {
+    return false;
+  }
+  *capacity = n;
+  return true;
+}
+
+Scratch* ScratchFor(int device) {
   thread_local auto* by_device = new std::unordered_map<int, Scratch>();
   Scratch& s = (*by_device)[device];
   if (s.stream == nullptr && hipStreamCreateWithFlags(&s.stream, hipStreamNonBlocking) != hipSuccess) {
     s.stream = nullptr;
     return nullptr;
   }
-  if (s.item_capacity < items) {
-    if (s.items != nullptr) (void)hipFree(s.items);
-    s.item_capacity = std::max<size_t>(items * 2, 4096);
-    if (hipMalloc(reinterpret_cast<void**>(&s.items), s.item_capacity * sizeof(ChunkItem)) !=
-        hipSuccess) {
-      s.items = nullptr;
-      s.item_capacity = 0;
-      return nullptr;
+  if (s.powers == nullptr) {
+    Powers host;
+    for (unsigned k = 0; k < kThreadsPerBlock; ++k) {
+      host.chunk[k] = Crc32cShift(1u << 31, static_cast<uint64_t>(k) * kChunkBytes);
     }
-  }
-  if (s.register_capacity < objects) {
-    if (s.registers != nullptr) (void)hipFree(s.registers);
-    s.register_capacity = std::max<size_t>(objects * 2, 256);
-    if (hipMalloc(reinterpret_cast<void**>(&s.registers), s.register_capacity * sizeof(uint32_t)) !=
-        hipSuccess) {
-      s.registers = nullptr;
-      s.register_capacity = 0;
+    std::memcpy(host.shift, Crc32cShiftPowers(), sizeof(host.shift));
+    if (hipMalloc(reinterpret_cast<void**>(&s.powers), sizeof(Powers)) != hipSuccess ||
+        hipMemcpy(s.powers, &host, sizeof(Powers), hipMemcpyHostToDevice) != hipSuccess) {
+      s.powers = nullptr;
       return nullptr;
     }
   }
   return &s;
+}
+
+class ScopedDevice {
+ public:
+  explicit ScopedDevice(int device) : device_(device) {
+    ok_ = hipGetDevice(&previous_) == hipSuccess &&
+          (previous_ == device || hipSetDevice(device) == hipSuccess);
+  }
+  ~ScopedDevice() {
+    if (ok_ && previous_ != device_) (void)hipSetDevice(previous_);
+  }
+  bool ok() const { return ok_; }
+
+ private:
+  int device_;
+  int previous_ = -1;
+  bool ok_ = false;
+};
+
+bool GpuChecksums(Scratch& s, const std::vector<std::vector<DeviceChecksumPiece>>& values,
+                  const std::vector<uint64_t>& sizes, std::vector<uint32_t>* registers) {
+  size_t piece_count = 0;
+  for (const auto& v : values) piece_count += v.size();
+  if (!Grow(&s.host_pieces, &s.pieces, &s.piece_capacity, std::max<size_t>(piece_count, 1)) ||
+      !Grow(&s.host_registers, &s.registers, &s.register_capacity, values.size())) {
+    return false;
+  }
+  uint32_t blocks = 0;
+  size_t n = 0;
+  for (size_t o = 0; o < values.size(); ++o) {
+    uint64_t after = sizes[o];
+    for (const auto& piece : values[o]) {
+      after -= piece.bytes;
+      if (piece.bytes == 0) continue;
+      const uint64_t chunks = (piece.bytes + kChunkBytes - 1) / kChunkBytes;
+      s.host_pieces[n++] = PieceDesc{static_cast<const uint8_t*>(piece.data), piece.bytes, after,
+                                     static_cast<uint32_t>(o), blocks};
+      blocks += static_cast<uint32_t>((chunks + kThreadsPerBlock - 1) / kThreadsPerBlock);
+    }
+  }
+  bool ok = hipMemsetAsync(s.registers, 0, values.size() * sizeof(uint32_t), s.stream) ==
+            hipSuccess;
+  if (ok && n != 0) {
+    ok = hipMemcpyAsync(s.pieces, s.host_pieces, n * sizeof(PieceDesc), hipMemcpyHostToDevice,
+                        s.stream) == hipSuccess;
+    if (ok) {
+      hipLaunchKernelGGL(ObjectChecksumKernel, dim3(blocks), dim3(kThreadsPerBlock), 0, s.stream,
+                         s.pieces, static_cast<uint32_t>(n), s.registers, s.powers);
+      ok = hipGetLastError() == hipSuccess;
+    }
+  }
+  ok = ok &&
+       hipMemcpyAsync(s.host_registers, s.registers, values.size() * sizeof(uint32_t),
+                      hipMemcpyDeviceToHost, s.stream) == hipSuccess &&
+       hipStreamSynchronize(s.stream) == hipSuccess;
+  if (ok) registers->assign(s.host_registers, s.host_registers + values.size());
+  return ok;
 }
 
 }  // namespace
@@ -153,53 +286,19 @@ bool DeviceObjectChecksums(int device, const std::vector<const std::string*>& ke
     out->clear();
     return true;
   }
-
-  std::vector<ChunkItem> items;
   std::vector<uint64_t> sizes(values.size(), 0);
   for (size_t o = 0; o < values.size(); ++o) {
     for (const auto& piece : values[o]) sizes[o] += piece.bytes;
-    uint64_t after = sizes[o];
-    for (const auto& piece : values[o]) {
-      const auto* base = static_cast<const uint8_t*>(piece.data);
-      for (uint64_t off = 0; off < piece.bytes; off += kChunkBytes) {
-        const auto bytes = static_cast<uint32_t>(std::min<uint64_t>(kChunkBytes, piece.bytes - off));
-        after -= bytes;
-        items.push_back(ChunkItem{base + off, after, bytes, static_cast<uint32_t>(o)});
-      }
-    }
   }
-
-  int previous = -1;
-  if (hipGetDevice(&previous) != hipSuccess) return false;
-  if (previous != device && hipSetDevice(device) != hipSuccess) return false;
-  std::vector<uint32_t> registers(values.size(), 0);
-  bool ok = false;
-  if (Scratch* s = ScratchFor(device, items.size(), values.size())) {
-    ShiftPowers powers;
-    std::memcpy(powers.entry, Crc32cShiftPowers(), sizeof(powers.entry));
-    const size_t blocks = (items.size() + kThreadsPerBlock - 1) / kThreadsPerBlock;
-    ok = hipMemcpyAsync(s->items, items.data(), items.size() * sizeof(ChunkItem),
-                        hipMemcpyHostToDevice, s->stream) == hipSuccess &&
-         hipMemsetAsync(s->registers, 0, values.size() * sizeof(uint32_t), s->stream) == hipSuccess;
-    if (ok && !items.empty()) {
-      hipLaunchKernelGGL(ObjectChecksumKernel, dim3(static_cast<unsigned>(blocks)),
-                         dim3(kThreadsPerBlock), 0, s->stream, s->items, items.size(), s->registers,
-                         powers);
-      ok = hipGetLastError() == hipSuccess;
-    }
-    ok = ok &&
-         hipMemcpyAsync(registers.data(), s->registers, values.size() * sizeof(uint32_t),
-                        hipMemcpyDeviceToHost, s->stream) == hipSuccess &&
-         hipStreamSynchronize(s->stream) == hipSuccess;
-  }
-  if (previous != device) (void)hipSetDevice(previous);
-  if (!ok) {
+  ScopedDevice scope(device);
+  Scratch* s = scope.ok() ? ScratchFor(device) : nullptr;
+  std::vector<uint32_t> registers;
+  if (s == nullptr || !GpuChecksums(*s, values, sizes, &registers)) {
     (void)hipGetLastError();
     MORI_UMBP_WARN("[DeviceChecksum] checksum of {} objects on device {} could not be issued",
                    values.size(), device);
     return false;
   }
-
   // The value's register from zero is what the kernel summed; fold in the key
   // and the initial state, which reach the end of the value shifted by its size.
   out->resize(values.size());
@@ -207,6 +306,42 @@ bool DeviceObjectChecksums(int device, const std::vector<const std::string*>& ke
     const uint32_t after_key = Crc32cUpdate(keys[o]->data(), keys[o]->size());
     (*out)[o] = ~(Crc32cShift(after_key, sizes[o]) ^ registers[o]);
   }
+  return true;
+}
+
+bool HostStagedObjectChecksums(int device, const std::vector<const std::string*>& keys,
+                               const std::vector<std::vector<DeviceChecksumPiece>>& values,
+                               std::vector<uint32_t>* out) {
+  if (out == nullptr || keys.size() != values.size()) return false;
+  ScopedDevice scope(device);
+  Scratch* s = scope.ok() ? ScratchFor(device) : nullptr;
+  if (s != nullptr && s->staging == nullptr &&
+      hipHostMalloc(reinterpret_cast<void**>(&s->staging), kStagingBytes, hipHostMallocDefault) !=
+          hipSuccess) {
+    s->staging = nullptr;
+  }
+  if (s == nullptr || s->staging == nullptr) {
+    (void)hipGetLastError();
+    return false;
+  }
+  std::vector<uint32_t> sums(values.size());
+  for (size_t o = 0; o < values.size(); ++o) {
+    ObjectChecksumBuilder builder(*keys[o]);
+    for (const auto& piece : values[o]) {
+      for (uint64_t off = 0; off < piece.bytes; off += kStagingBytes) {
+        const size_t bytes = static_cast<size_t>(std::min<uint64_t>(kStagingBytes, piece.bytes - off));
+        if (hipMemcpyAsync(s->staging, static_cast<const uint8_t*>(piece.data) + off, bytes,
+                           hipMemcpyDeviceToHost, s->stream) != hipSuccess ||
+            hipStreamSynchronize(s->stream) != hipSuccess) {
+          (void)hipGetLastError();
+          return false;
+        }
+        builder.Update(s->staging, bytes);
+      }
+    }
+    sums[o] = builder.Finish();
+  }
+  *out = std::move(sums);
   return true;
 }
 
